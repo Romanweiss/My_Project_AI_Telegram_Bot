@@ -1,0 +1,47 @@
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:latest
+    container_name: open-webui
+    restart: unless-stopped
+    ports:
+      - "3000:8080"
+    environment:
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      # (опционально) если захочешь, позже можно подключить webui к БД/настроить
+    volumes:
+      - open-webui-data:/app/backend/data
+      - F:/Learning_projects/ai/ai-lab/AI_Knowledge:/knowledge
+    depends_on:
+      - postgres
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=ai_bot
+      - POSTGRES_USER=ai_bot
+      - POSTGRES_PASSWORD=ai_bot_password_change_me
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: ai-pgadmin
+    restart: unless-stopped
+    ports:
+      - "5050:80"
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=admin@local
+      - PGADMIN_DEFAULT_PASSWORD=admin_password_change_me
+    depends_on:
+      - postgres
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+
+volumes:
+  open-webui-data:
+  pg-data:
+  pgadmin-data:

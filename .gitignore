@@ -1,0 +1,63 @@
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# =========================
+# Env & secrets
+# =========================
+.env
+.env.*
+*.key
+*.pem
+
+# =========================
+# Logs & runtime data
+# =========================
+logs/
+*.log
+
+# =========================
+# Ollama / LLM models (ВАЖНО)
+# =========================
+ollama/
+models/
+*.gguf
+
+# =========================
+# AI Knowledge / embeddings cache
+# =========================
+ai-lab/AI_Knowledge/**
+!ai-lab/AI_Knowledge/README.md
+
+# =========================
+# Docker
+# =========================
+**/data/
+**/volumes/
+docker-data/
+
+# =========================
+# IDE
+# =========================
+.vscode/
+.idea/
+.DS_Store
+
+# =========================
+# Misc
+# =========================
+test.txt
