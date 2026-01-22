@@ -1,26 +1,23 @@
 # main.py
 from __future__ import annotations
 
-import os
 import json
+import os
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union
 from uuid import uuid4
 
 import requests
-from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
-
-# =========================
-# Load .env
-# =========================
-load_dotenv()
+# Postgres logging (psycopg3)
+import psycopg
 
 
 # =========================
@@ -42,18 +39,14 @@ app.add_middleware(JsonUtf8Middleware)
 
 
 # =========================
-# Settings (from env + defaults)
+# Settings
 # =========================
-# You can set:
-# OLLAMA_HOST=http://localhost:11434
-# OLLAMA_MODEL=gemma3:latest
-# OLLAMA_TIMEOUT=120
-OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-OLLAMA_CHAT_URL = os.getenv("OLLAMA_CHAT_URL", f"{OLLAMA_HOST}/api/chat")
-OLLAMA_URL = os.getenv("OLLAMA_URL", f"{OLLAMA_HOST}/api/generate")
-
+OLLAMA_CHAT_URL = os.getenv("OLLAMA_CHAT_URL", "http://localhost:11434/api/chat")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate")
 DEFAULT_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:latest")
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "120"))
+
+PG_DSN = os.getenv("PG_DSN")  # postgresql://user:pass@host:5432/db
 
 BASE_DIR = Path(__file__).resolve().parent
 SYSTEM_PROMPT_PATH = BASE_DIR / "system_prompt.txt"
@@ -64,15 +57,16 @@ DEFAULT_SYSTEM_PROMPT = (
     "1) Отвечай по делу и полностью выполняй запрос пользователя.\n"
     "2) Если пользователь просит список/таблицу/несколько пунктов — выдай все пункты, не сокращай.\n"
     "3) Если запрос неполный — задай 1 уточняющий вопрос.\n"
-    "4) Не выдумывай факты. Если не уверен — скажи, что не уверен, и предложи как уточнить.\n"
+    "4) Не выдумывай факты.\n"
+    "5) Если не уверен — прямо скажи, что не уверен.\n"
 )
 
 
 def load_system_prompt() -> str:
     try:
-        return SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
+        return SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return DEFAULT_SYSTEM_PROMPT.strip()
+        return DEFAULT_SYSTEM_PROMPT
 
 
 # =========================
@@ -119,10 +113,16 @@ class ChatRequest(BaseModel):
     num_predict: Optional[int] = None
     top_k: Optional[int] = None
     repeat_penalty: Optional[float] = None
+    # stop: Optional[List[str]] = None
 
     # JSON mode
     json_schema: Optional[dict] = None
     strict_json: bool = False
+
+    # Telegram metadata (optional; telegram_bot.py может присылать)
+    chat_id: Optional[int] = None
+    user_id: Optional[int] = None
+    username: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -148,6 +148,73 @@ MAX_HISTORY_MESSAGES = 50
 # =========================
 # Helpers
 # =========================
+def pg_enabled() -> bool:
+    return bool(PG_DSN)
+
+
+def pg_log_llm_request(
+    *,
+    session_id: str,
+    chat_id: Optional[int],
+    user_id: Optional[int],
+    username: Optional[str],
+    mode: str,
+    model: str,
+    options: dict,
+    prompt: str,
+    response: str,
+    latency_ms: int,
+    ok: bool,
+    error: Optional[str],
+):
+    """
+    Синхронная запись лога. Если БД недоступна — не валим API.
+    """
+    if not pg_enabled():
+        return
+
+    try:
+        with psycopg.connect(PG_DSN, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO llm_requests(
+                      session_id, chat_id, user_id, username,
+                      mode, model, options,
+                      prompt, response,
+                      prompt_len, response_len,
+                      latency_ms, ok, error
+                    )
+                    VALUES (
+                      %(session_id)s, %(chat_id)s, %(user_id)s, %(username)s,
+                      %(mode)s, %(model)s, %(options)s,
+                      %(prompt)s, %(response)s,
+                      %(prompt_len)s, %(response_len)s,
+                      %(latency_ms)s, %(ok)s, %(error)s
+                    )
+                    """,
+                    {
+                        "session_id": session_id,
+                        "chat_id": chat_id,
+                        "user_id": user_id,
+                        "username": username,
+                        "mode": mode,
+                        "model": model,
+                        "options": json.dumps(options, ensure_ascii=False),
+                        "prompt": prompt,
+                        "response": response,
+                        "prompt_len": len(prompt or ""),
+                        "response_len": len(response or ""),
+                        "latency_ms": latency_ms,
+                        "ok": ok,
+                        "error": error,
+                    },
+                )
+    except Exception:
+        # deliberately swallow errors to keep API stable
+        return
+
+
 def build_ollama_options(req: BaseModel) -> dict:
     opts: dict = {}
     for key in ("temperature", "top_p", "top_k", "repeat_penalty", "seed", "num_predict"):
@@ -159,28 +226,27 @@ def build_ollama_options(req: BaseModel) -> dict:
 
 
 def default_num_predict_for_mode(mode: str) -> int:
-    # базовые дефолты (можно дальше тюнить)
     if mode == "one_word":
         return 24
     if mode == "short":
-        return 384
+        return 256
     if mode == "json":
         return 256
-    return 900
+    return 768  # чуть больше, чтобы списки не резались
 
 
 def system_instruction_for_mode(mode: str, schema: Optional[dict]) -> str:
-    base = load_system_prompt()
+    base = load_system_prompt().strip()
 
     if mode == "one_word":
         return base + "\n\nОтвечай строго одним словом. Без пояснений."
 
     if mode == "short":
-        # ВАЖНО: short = коротко, но не урезать если пользователь просит список/шаги
+        # ВАЖНО: short не должен резать списки
         return (
             base
-            + "\n\nОтвечай кратко (обычно 2–3 предложения). "
-            "НО если пользователь просит список/шаги/таблицу — дай полный список без сокращений."
+            + "\n\nРежим SHORT: отвечай кратко (обычно 1–3 предложения). "
+            "Но если просят список/шаги/таблицу/несколько пунктов — дай полный список без сокращений."
         )
 
     if mode == "json":
@@ -215,42 +281,16 @@ def enforce_one_word(text: str) -> str:
     return m.group(0) if m else (t[:1] if t else "")
 
 
-def _looks_like_list_output(text: str) -> bool:
-    """
-    Если модель уже начала список/маркированный список/таблицу —
-    не режем short-ответ.
-    """
-    t = (text or "").strip()
-    if not t:
-        return False
-
-    # нумерованный список: "1." / "1)" в начале строк
-    if re.search(r"(?m)^\s*\d+[\.\)]\s+\S+", t):
-        return True
-
-    # маркеры: "-", "•", "*"
-    if re.search(r"(?m)^\s*[-•*]\s+\S+", t):
-        return True
-
-    # простая табличка (много строк с разделителем)
-    if t.count("\n") >= 4 and ("|" in t or "\t" in t):
-        return True
-
-    return False
-
-
 def enforce_short(text: str) -> str:
+    # soft-short: до 2 предложений, но если модель сама дала список — лучше не резать.
     t = (text or "").strip()
-    # если это список/таблица — НЕ режем
-    if _looks_like_list_output(t):
-        return t
-
-    # иначе режем до 2-3 предложений
+    if "\n" in t and re.search(r"(^|\n)\s*(\d+[\).\]]|-|\*)\s+", t):
+        return t  # похоже на список — не режем
     parts = re.split(r"(?<=[.!?…])\s+", t)
     parts = [p for p in parts if p.strip()]
     if not parts:
         return t
-    return " ".join(parts[:3]).strip()
+    return " ".join(parts[:2]).strip()
 
 
 def _type_ok(value, t: str) -> bool:
@@ -310,7 +350,6 @@ def enforce_json(text: str, schema: Optional[dict]) -> dict:
     t = (text or "").strip()
     obj: Optional[dict] = None
 
-    # 1) как есть
     try:
         parsed = json.loads(t)
         if isinstance(parsed, dict):
@@ -318,7 +357,6 @@ def enforce_json(text: str, schema: Optional[dict]) -> dict:
     except Exception:
         obj = None
 
-    # 2) вырезать { ... }
     if obj is None and "{" in t and "}" in t:
         start = t.find("{")
         end = t.rfind("}")
@@ -330,19 +368,17 @@ def enforce_json(text: str, schema: Optional[dict]) -> dict:
         except Exception:
             obj = None
 
-    # 3) fallback
     if obj is None:
         obj = {"answer": t}
 
-    # 4) schema-fit (мягко)
     if schema:
         ok, _ = validate_simple_json_schema(obj, schema)
         if ok:
             return obj
-
         req = schema.get("required", [])
         if "answer" in req and "answer" not in obj:
             obj["answer"] = t
+        return obj
 
     return obj
 
@@ -357,17 +393,26 @@ def apply_response_mode(mode: str, content: str, schema: Optional[dict]) -> Any:
     return content
 
 
+def extract_prompt_text(req_messages: List[ChatMessage]) -> str:
+    """
+    Для логов: вытаскиваем весь пользовательский текст из входящего запроса.
+    """
+    parts = []
+    for m in req_messages:
+        if m.role == "user":
+            if isinstance(m.content, dict):
+                parts.append(json.dumps(m.content, ensure_ascii=False))
+            else:
+                parts.append(str(m.content))
+    return "\n\n".join(parts).strip()
+
+
 # =========================
 # Routes
 # =========================
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
-        "model": DEFAULT_MODEL,
-        "ollama_chat": OLLAMA_CHAT_URL,
-        "timeout": OLLAMA_TIMEOUT,
-    }
+    return {"status": "ok"}
 
 
 @app.get("/system", response_class=PlainTextResponse)
@@ -387,27 +432,52 @@ def set_system(req: SystemPromptUpdate):
 def generate(req: GenerateRequest):
     model_to_use = req.model or DEFAULT_MODEL
 
-    payload = {
-        "model": model_to_use,
-        "prompt": req.prompt,
-        "stream": False,
-    }
+    payload = {"model": model_to_use, "prompt": req.prompt, "stream": False}
 
     opts = build_ollama_options(req)
     if "num_predict" not in opts:
         opts["num_predict"] = 512
-    if opts:
-        payload["options"] = opts
+    payload["options"] = opts
 
-    r = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT)
-    r.raise_for_status()
-    data = r.json()
+    t0 = time.perf_counter()
+    ok = True
+    err_text: Optional[str] = None
+    response_text = ""
+
+    try:
+        r = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
+        response_text = data.get("response", "")
+        model_from = data.get("model", model_to_use)
+    except Exception as e:
+        ok = False
+        err_text = str(e)
+        model_from = model_to_use
+        raise
+    finally:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        # логируем как "generate" запрос (session_id None)
+        pg_log_llm_request(
+            session_id="generate",
+            chat_id=None,
+            user_id=None,
+            username=None,
+            mode="generate",
+            model=model_from,
+            options=opts,
+            prompt=req.prompt,
+            response=response_text,
+            latency_ms=latency_ms,
+            ok=ok,
+            error=err_text,
+        )
 
     return GenerateResponse(
         id=str(uuid4()),
         created_at=datetime.now(timezone.utc),
-        model=data.get("model", model_to_use),
-        response=data.get("response", ""),
+        model=model_from,
+        response=response_text,
         source="ollama",
     )
 
@@ -429,7 +499,7 @@ def chat(req: ChatRequest):
     if len(history) > MAX_HISTORY_MESSAGES:
         history = [history[0]] + history[-(MAX_HISTORY_MESSAGES - 1) :]
 
-    # Ollama expects string content; if dict -> json string
+    # Ollama expects string content
     ollama_messages = []
     for m in history:
         if isinstance(m.content, dict):
@@ -438,44 +508,72 @@ def chat(req: ChatRequest):
             content_str = str(m.content)
         ollama_messages.append({"role": m.role, "content": content_str})
 
-    # options
+    payload = {"model": model_to_use, "messages": ollama_messages, "stream": False}
+
     opts = build_ollama_options(req)
 
     if "num_predict" not in opts:
         opts["num_predict"] = default_num_predict_for_mode(req.response_mode)
-
     if "temperature" not in opts:
-        opts["temperature"] = 0.85 if req.response_mode != "one_word" else 0.2
-
+        opts["temperature"] = 0.9 if req.response_mode != "one_word" else 0.2
     if "top_p" not in opts:
         opts["top_p"] = 0.95
 
-    payload = {
-        "model": model_to_use,
-        "messages": ollama_messages,
-        "stream": False,
-        "options": opts,
-    }
+    payload["options"] = opts
 
-    r = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=OLLAMA_TIMEOUT)
-    r.raise_for_status()
-    data = r.json()
+    t0 = time.perf_counter()
+    ok = True
+    err_text: Optional[str] = None
+    model_from = model_to_use
+    final_content_for_log = ""
 
-    msg = data.get("message") or {}
-    raw_text = msg.get("content", "")
+    prompt_for_log = extract_prompt_text(req.messages)
 
-    final_content = apply_response_mode(req.response_mode, raw_text, req.json_schema)
+    try:
+        r = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=OLLAMA_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
 
-    # strict json schema
-    if req.response_mode == "json" and req.strict_json and req.json_schema:
-        ok, err = validate_simple_json_schema(final_content, req.json_schema)
-        if not ok:
-            raise HTTPException(status_code=422, detail=f"JSON schema validation failed: {err}")
+        msg = data.get("message") or {}
+        raw_text = msg.get("content", "")
+        model_from = data.get("model", model_to_use)
 
-    assistant_msg = ChatMessage(
-        role=msg.get("role", "assistant"),
-        content=final_content,
-    )
+        final_content = apply_response_mode(req.response_mode, raw_text, req.json_schema)
+
+        # strict json schema
+        if req.response_mode == "json" and req.strict_json and req.json_schema:
+            ok_schema, err_schema = validate_simple_json_schema(final_content, req.json_schema)
+            if not ok_schema:
+                raise HTTPException(status_code=422, detail=f"JSON schema validation failed: {err_schema}")
+
+        # для лога приводим к строке
+        if isinstance(final_content, dict):
+            final_content_for_log = json.dumps(final_content, ensure_ascii=False)
+        else:
+            final_content_for_log = str(final_content)
+
+        assistant_msg = ChatMessage(role=msg.get("role", "assistant"), content=final_content)
+
+    except Exception as e:
+        ok = False
+        err_text = str(e)
+        raise
+    finally:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        pg_log_llm_request(
+            session_id=session_id,
+            chat_id=req.chat_id,
+            user_id=req.user_id,
+            username=req.username,
+            mode=req.response_mode,
+            model=model_from,
+            options=opts,
+            prompt=prompt_for_log,
+            response=final_content_for_log,
+            latency_ms=latency_ms,
+            ok=ok,
+            error=err_text,
+        )
 
     history.append(assistant_msg)
     SESSIONS[session_id] = history
@@ -483,7 +581,7 @@ def chat(req: ChatRequest):
     return ChatResponse(
         id=str(uuid4()),
         created_at=datetime.now(timezone.utc),
-        model=data.get("model", model_to_use),
+        model=model_from,
         message=assistant_msg,
         source="ollama",
         session_id=session_id,
