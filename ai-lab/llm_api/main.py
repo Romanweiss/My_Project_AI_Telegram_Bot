@@ -24,6 +24,7 @@ import psycopg
 # App + Middleware
 # =========================
 app = FastAPI()
+PG_DSN = os.getenv("PG_DSN")
 
 
 class JsonUtf8Middleware(BaseHTTPMiddleware):

@@ -175,11 +175,14 @@ def build_request_body(chat_id: int, text: str, mode: str) -> dict:
 
     return {
         "session_id": str(chat_id),
+        "chat_id": chat_id,
+        "user_id": None,       # заполним ниже в on_user_text (лучше там)
+        "username": None,      # заполним ниже в on_user_text
         "response_mode": response_mode,
         "messages": [{"role": "user", "content": text}],
         "temperature": temperature,
         "top_p": 0.95,
-        "num_predict": num_predict,
+        "num_predict": num_predict
     }
 
 
@@ -291,6 +294,9 @@ async def on_user_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mode = get_mode(chat_id)
 
     body = build_request_body(chat_id, text, mode)
+
+    body["user_id"] = update.effective_user.id if update.effective_user else None
+    body["username"] = update.effective_user.username if update.effective_user else None
 
     try:
         await update.effective_chat.send_action(ChatAction.TYPING)
