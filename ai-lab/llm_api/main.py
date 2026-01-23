@@ -7,17 +7,26 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 # Postgres logging (psycopg3)
 import psycopg
+
+# ✅ Вынесенные схемы
+from .schemas import (
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    GenerateRequest,
+    GenerateResponse,
+    SystemPromptUpdate,
+)
 
 
 # =========================
@@ -68,75 +77,6 @@ def load_system_prompt() -> str:
         return SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
     except FileNotFoundError:
         return DEFAULT_SYSTEM_PROMPT
-
-
-# =========================
-# Schemas
-# =========================
-class GenerateRequest(BaseModel):
-    prompt: str
-    model: Optional[str] = None
-
-    temperature: Optional[float] = None
-    top_p: Optional[float] = None
-    seed: Optional[int] = None
-    num_predict: Optional[int] = None
-    top_k: Optional[int] = None
-    repeat_penalty: Optional[float] = None
-    # stop лучше пока не использовать (может резать списки)
-    # stop: Optional[List[str]] = None
-
-
-class GenerateResponse(BaseModel):
-    id: str
-    created_at: datetime
-    model: str
-    response: str
-    source: str
-
-
-class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: Union[str, Dict[str, Any]]
-
-
-class ChatRequest(BaseModel):
-    messages: List[ChatMessage]
-    model: Optional[str] = None
-    session_id: Optional[str] = None
-
-    response_mode: Literal["default", "one_word", "short", "json"] = "default"
-
-    # sampling / limits
-    temperature: Optional[float] = None
-    top_p: Optional[float] = None
-    seed: Optional[int] = None
-    num_predict: Optional[int] = None
-    top_k: Optional[int] = None
-    repeat_penalty: Optional[float] = None
-    # stop: Optional[List[str]] = None
-
-    # JSON mode
-    json_schema: Optional[dict] = None
-    strict_json: bool = False
-
-    # Telegram metadata (optional; telegram_bot.py может присылать)
-    chat_id: Optional[int] = None
-    user_id: Optional[int] = None
-    username: Optional[str] = None
-
-
-class ChatResponse(BaseModel):
-    id: str
-    created_at: datetime
-    model: str
-    message: ChatMessage
-    source: str
-    session_id: str
-
-
-class SystemPromptUpdate(BaseModel):
-    system_prompt: str = Field(..., min_length=1)
 
 
 # =========================
@@ -211,12 +151,14 @@ def pg_log_llm_request(
                         "error": error,
                     },
                 )
-    except Exception:
-        # deliberately swallow errors to keep API stable
+    except Exception as e:
+        import traceback
+        print("pg_log_llm_request FAILED:", e)
+        traceback.print_exc()
         return
 
 
-def build_ollama_options(req: BaseModel) -> dict:
+def build_ollama_options(req) -> dict:
     opts: dict = {}
     for key in ("temperature", "top_p", "top_k", "repeat_penalty", "seed", "num_predict"):
         if hasattr(req, key):
@@ -233,7 +175,10 @@ def default_num_predict_for_mode(mode: str) -> int:
         return 256
     if mode == "json":
         return 256
-    return 768  # чуть больше, чтобы списки не резались
+    if mode == "full":
+        # можно чуть больше, чтобы реже резало длинные ответы
+        return 1536
+    return 768  # default
 
 
 def system_instruction_for_mode(mode: str, schema: Optional[dict]) -> str:
@@ -262,7 +207,15 @@ def system_instruction_for_mode(mode: str, schema: Optional[dict]) -> str:
             'Если сомневаешься — используй {"answer":"..."}.\n'
             + schema_txt
         )
+    
+    if mode == "full":
+        return (
+            base
+            + "\n\nРежим FULL: отвечай максимально подробно и структурировано. "
+            "Если уместно — добавляй шаги, примеры, альтернативы и подводные камни."
+        )
 
+    # full/default: базовый промпт
     return base
 
 
@@ -391,6 +344,7 @@ def apply_response_mode(mode: str, content: str, schema: Optional[dict]) -> Any:
         return enforce_short(content)
     if mode == "json":
         return enforce_json(content, schema)
+    # full/default: без пост-обработки
     return content
 
 
@@ -413,7 +367,7 @@ def extract_prompt_text(req_messages: List[ChatMessage]) -> str:
 # =========================
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "pg_enabled": bool(PG_DSN)}
 
 
 @app.get("/system", response_class=PlainTextResponse)
@@ -458,7 +412,6 @@ def generate(req: GenerateRequest):
         raise
     finally:
         latency_ms = int((time.perf_counter() - t0) * 1000)
-        # логируем как "generate" запрос (session_id None)
         pg_log_llm_request(
             session_id="generate",
             chat_id=None,
@@ -485,6 +438,7 @@ def generate(req: GenerateRequest):
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
+    print("DEBUG response_mode:", req.response_mode, "session_id:", req.session_id)
     if req.response_mode == "json" and req.strict_json and not req.json_schema:
         raise HTTPException(status_code=400, detail="strict_json=true requires json_schema")
 
@@ -541,13 +495,11 @@ def chat(req: ChatRequest):
 
         final_content = apply_response_mode(req.response_mode, raw_text, req.json_schema)
 
-        # strict json schema
         if req.response_mode == "json" and req.strict_json and req.json_schema:
             ok_schema, err_schema = validate_simple_json_schema(final_content, req.json_schema)
             if not ok_schema:
                 raise HTTPException(status_code=422, detail=f"JSON schema validation failed: {err_schema}")
 
-        # для лога приводим к строке
         if isinstance(final_content, dict):
             final_content_for_log = json.dumps(final_content, ensure_ascii=False)
         else:

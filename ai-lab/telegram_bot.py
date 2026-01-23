@@ -26,7 +26,7 @@ API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 # --- Режимы ---
 MODE_SHORT = "short"
 MODE_DEFAULT = "default"
-MODE_FULL = "full"  # логический: на API уйдет response_mode="default" + больше num_predict
+MODE_FULL = "full"  # на API уйдет response_mode="full" + больше num_predict
 
 # chat_id -> mode
 CHAT_MODE: dict[int, str] = {}
@@ -165,7 +165,7 @@ def build_request_body(chat_id: int, text: str, mode: str) -> dict:
         num_predict = 256 if listy else 160
         temperature = 0.7
     elif mode == MODE_FULL:
-        response_mode = "default"
+        response_mode = "full"
         num_predict = 1800 if listy else 1400
         temperature = 0.9
     else:
