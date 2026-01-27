@@ -1,98 +1,249 @@
-# main.py
 from __future__ import annotations
 
 import json
 import os
-import re
 import time
+import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
-import requests
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse
-from starlette.middleware.base import BaseHTTPMiddleware
-
-# Postgres logging (psycopg3)
 import psycopg
-
-# ✅ Вынесенные схемы
-from .schemas import (
-    ChatMessage,
-    ChatRequest,
-    ChatResponse,
-    GenerateRequest,
-    GenerateResponse,
-    SystemPromptUpdate,
-)
-
-
-# =========================
-# App + Middleware
-# =========================
-app = FastAPI()
-PG_DSN = os.getenv("PG_DSN")
-
-
-class JsonUtf8Middleware(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
-        response = await call_next(request)
-        ct = response.headers.get("content-type", "")
-        if ct.startswith("application/json") and "charset" not in ct:
-            response.headers["content-type"] = "application/json; charset=utf-8"
-        return response
-
-
-app.add_middleware(JsonUtf8Middleware)
+import requests
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
 
 
 # =========================
 # Settings
 # =========================
-OLLAMA_CHAT_URL = os.getenv("OLLAMA_CHAT_URL", "http://localhost:11434/api/chat")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate")
-DEFAULT_MODEL = os.getenv("OLLAMA_MODEL", "gemma3:latest")
-OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "120"))
+OLLAMA_CHAT_URL = os.getenv("OLLAMA_CHAT_URL", "http://localhost:11434/api/chat")
+OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
 
-PG_DSN = os.getenv("PG_DSN")  # postgresql://user:pass@host:5432/db
+DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemma3:latest")
 
-BASE_DIR = Path(__file__).resolve().parent
-SYSTEM_PROMPT_PATH = BASE_DIR / "system_prompt.txt"
+PG_DSN = os.getenv("PG_DSN", "").strip()  # e.g. postgresql://user:pass@host:5432/db
+MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))
 
-DEFAULT_SYSTEM_PROMPT = (
-    "Ты — помощник.\n"
-    "Правила:\n"
-    "1) Отвечай по делу и полностью выполняй запрос пользователя.\n"
-    "2) Если пользователь просит список/таблицу/несколько пунктов — выдай все пункты, не сокращай.\n"
-    "3) Если запрос неполный — задай 1 уточняющий вопрос.\n"
-    "4) Не выдумывай факты.\n"
-    "5) Если не уверен — прямо скажи, что не уверен.\n"
-)
-
-
-def load_system_prompt() -> str:
-    try:
-        return SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return DEFAULT_SYSTEM_PROMPT
+SYSTEM_PROMPT_PATH = Path(os.getenv("SYSTEM_PROMPT_PATH", "system_prompt.txt"))
 
 
 # =========================
-# In-memory sessions
+# Models
 # =========================
+class ChatMessage(BaseModel):
+    role: str
+    content: Union[str, Dict[str, Any]]
+
+
+class ChatRequest(BaseModel):
+    messages: List[ChatMessage]
+    model: Optional[str] = None
+    session_id: Optional[str] = None
+
+    # telegram metadata (optional)
+    chat_id: Optional[int] = None
+    user_id: Optional[int] = None
+    username: Optional[str] = None
+
+    # response mode
+    response_mode: str = Field(default="default")  # short/default/full/json/one_word
+    strict_json: bool = False
+    json_schema: Optional[Dict[str, Any]] = None
+
+    # generation options
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    num_predict: Optional[int] = None
+
+
+class ChatResponse(BaseModel):
+    id: str
+    created_at: datetime
+    model: str
+    message: ChatMessage
+    source: str
+    session_id: str
+
+
+class GenerateRequest(BaseModel):
+    prompt: str
+    model: Optional[str] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    num_predict: Optional[int] = None
+
+
+class GenerateResponse(BaseModel):
+    id: str
+    created_at: datetime
+    model: str
+    response: str
+    source: str
+
+
+class SystemPromptUpdate(BaseModel):
+    system_prompt: str
+
+
+# =========================
+# App state
+# =========================
+app = FastAPI()
 SESSIONS: Dict[str, List[ChatMessage]] = {}
-MAX_HISTORY_MESSAGES = 50
 
 
 # =========================
-# Helpers
+# Helpers: system prompt
 # =========================
-def pg_enabled() -> bool:
-    return bool(PG_DSN)
+def load_system_prompt() -> str:
+    if SYSTEM_PROMPT_PATH.exists():
+        return SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
+    return "You are a helpful assistant."
 
 
+def ensure_system_message(history: List[ChatMessage], response_mode: str, json_schema: Optional[dict]) -> List[ChatMessage]:
+    sys = load_system_prompt()
+    # for JSON mode we can optionally enforce constraints, but keep it simple here
+    if history and history[0].role == "system":
+        history[0] = ChatMessage(role="system", content=sys)
+        return history
+    return [ChatMessage(role="system", content=sys)] + history
+
+
+# =========================
+# Helpers: intent + headers
+# =========================
+def detect_intent(text: str) -> str:
+    t = (text or "").lower().strip()
+
+    if re.search(r"\b(переведи|translate|translation)\b", t):
+        return "translation"
+    if re.search(r"\b(рецепт|как приготовить|ингредиент)\b", t):
+        return "recipe"
+    if re.search(r"\b(sql|python|django|docker|ошибка|traceback|stack)\b", t):
+        return "dev_help"
+    if re.search(r"\b(что такое|объясни|расскажи|почему)\b", t):
+        return "qa"
+    return "other"
+
+
+def parse_accept_language(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    # "ru-RU,ru;q=0.9,en-US;q=0.8" -> "ru"
+    first = value.split(",")[0].strip()
+    if not first:
+        return None
+    return first.split("-")[0].lower()[:8]
+
+
+def get_client_ip(request: Request) -> Optional[str]:
+    # If you ever add reverse proxy: prefer X-Forwarded-For
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        # "client, proxy1, proxy2" -> "client"
+        return xff.split(",")[0].strip()
+    if request.client:
+        return request.client.host
+    return None
+
+
+# =========================
+# Helpers: schema validation (simple)
+# =========================
+def validate_simple_json_schema(text: str, schema: Dict[str, Any]) -> Tuple[bool, str]:
+    try:
+        obj = json.loads(text)
+    except Exception as e:
+        return False, f"Invalid JSON: {e}"
+
+    if schema.get("type") == "object" and "properties" in schema:
+        props = schema["properties"]
+        required = schema.get("required", [])
+        for k in required:
+            if k not in obj:
+                return False, f"Missing required key: {k}"
+        for k, spec in props.items():
+            if k in obj and "type" in spec:
+                t = spec["type"]
+                if t == "string" and not isinstance(obj[k], str):
+                    return False, f"Key '{k}' must be string"
+                if t == "number" and not isinstance(obj[k], (int, float)):
+                    return False, f"Key '{k}' must be number"
+                if t == "integer" and not isinstance(obj[k], int):
+                    return False, f"Key '{k}' must be integer"
+                if t == "boolean" and not isinstance(obj[k], bool):
+                    return False, f"Key '{k}' must be boolean"
+                if t == "array" and not isinstance(obj[k], list):
+                    return False, f"Key '{k}' must be array"
+                if t == "object" and not isinstance(obj[k], dict):
+                    return False, f"Key '{k}' must be object"
+    return True, ""
+
+
+# =========================
+# Helpers: response mode
+# =========================
+def default_num_predict_for_mode(response_mode: str) -> int:
+    if response_mode == "short":
+        return 160
+    if response_mode == "full":
+        return 1400
+    if response_mode == "one_word":
+        return 5
+    if response_mode == "json":
+        return 768
+    return 650
+
+
+def apply_response_mode(response_mode: str, raw_text: str, json_schema: Optional[dict]) -> Union[str, Dict[str, Any]]:
+    t = (raw_text or "").strip()
+
+    if response_mode == "one_word":
+        # keep only first token-ish
+        return t.split()[0] if t else ""
+
+    if response_mode == "json":
+        # attempt parse; if fails return raw string
+        try:
+            return json.loads(t)
+        except Exception:
+            return t
+
+    # default/short/full: just return text, you control lengths via num_predict
+    return t
+
+
+def build_ollama_options(req: Union[ChatRequest, GenerateRequest]) -> Dict[str, Any]:
+    opts: Dict[str, Any] = {}
+    if getattr(req, "temperature", None) is not None:
+        opts["temperature"] = req.temperature
+    if getattr(req, "top_p", None) is not None:
+        opts["top_p"] = req.top_p
+    if getattr(req, "num_predict", None) is not None:
+        opts["num_predict"] = req.num_predict
+    return opts
+
+
+def extract_prompt_text(messages: List[ChatMessage]) -> str:
+    parts = []
+    for m in messages:
+        if m.role == "user":
+            if isinstance(m.content, dict):
+                parts.append(json.dumps(m.content, ensure_ascii=False))
+            else:
+                parts.append(str(m.content))
+    return "\n\n".join(parts).strip()
+
+
+# =========================
+# Postgres logger
+# =========================
 def pg_log_llm_request(
     *,
     session_id: str,
@@ -101,265 +252,88 @@ def pg_log_llm_request(
     username: Optional[str],
     mode: str,
     model: str,
-    options: dict,
+    options: Dict[str, Any],
     prompt: str,
     response: str,
     latency_ms: int,
     ok: bool,
     error: Optional[str],
-):
-    """
-    Синхронная запись лога. Если БД недоступна — не валим API.
-    """
-    if not pg_enabled():
+    ip: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    lang: Optional[str] = None,
+    intent: Optional[str] = None,
+) -> None:
+    if not PG_DSN:
         return
 
+    options_json = json.dumps(options or {}, ensure_ascii=False)
+
+    prompt_len = len(prompt or "")
+    response_len = len(response or "")
+
+    base_cols = """
+        ts, session_id, chat_id, user_id, username, mode, model, options,
+        prompt, response, prompt_len, response_len, latency_ms, ok, error,
+        user_agent, lang, intent
+    """
+
+    base_vals = """
+        now(), %s, %s, %s, %s, %s, %s, %s,
+        %s, %s, %s, %s, %s, %s, %s,
+        %s, %s, %s
+    """
+
+    params_common = [
+        session_id,
+        chat_id,
+        user_id,
+        username,
+        mode,
+        model,
+        options_json,
+        prompt,
+        response,
+        prompt_len,
+        response_len,
+        latency_ms,
+        ok,
+        error,
+        user_agent,
+        lang,
+        intent,
+    ]
+
+    # We handle both possible column names: ip OR ip_inet
+    sql_try_ip = f"""
+        INSERT INTO llm_requests (
+            {base_cols}, ip
+        )
+        VALUES (
+            {base_vals}, %s
+        )
+    """
+
+    sql_try_ip_inet = f"""
+        INSERT INTO llm_requests (
+            {base_cols}, ip_inet
+        )
+        VALUES (
+            {base_vals}, %s
+        )
+    """
+
     try:
-        with psycopg.connect(PG_DSN, autocommit=True) as conn:
+        with psycopg.connect(PG_DSN) as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO llm_requests(
-                      session_id, chat_id, user_id, username,
-                      mode, model, options,
-                      prompt, response,
-                      prompt_len, response_len,
-                      latency_ms, ok, error
-                    )
-                    VALUES (
-                      %(session_id)s, %(chat_id)s, %(user_id)s, %(username)s,
-                      %(mode)s, %(model)s, %(options)s,
-                      %(prompt)s, %(response)s,
-                      %(prompt_len)s, %(response_len)s,
-                      %(latency_ms)s, %(ok)s, %(error)s
-                    )
-                    """,
-                    {
-                        "session_id": session_id,
-                        "chat_id": chat_id,
-                        "user_id": user_id,
-                        "username": username,
-                        "mode": mode,
-                        "model": model,
-                        "options": json.dumps(options, ensure_ascii=False),
-                        "prompt": prompt,
-                        "response": response,
-                        "prompt_len": len(prompt or ""),
-                        "response_len": len(response or ""),
-                        "latency_ms": latency_ms,
-                        "ok": ok,
-                        "error": error,
-                    },
-                )
+                try:
+                    cur.execute(sql_try_ip, params_common + [ip])
+                except Exception:
+                    # fallback to ip_inet if column name differs
+                    cur.execute(sql_try_ip_inet, params_common + [ip])
+            conn.commit()
     except Exception as e:
-        import traceback
-        print("pg_log_llm_request FAILED:", e)
-        traceback.print_exc()
-        return
-
-
-def build_ollama_options(req) -> dict:
-    opts: dict = {}
-    for key in ("temperature", "top_p", "top_k", "repeat_penalty", "seed", "num_predict"):
-        if hasattr(req, key):
-            val = getattr(req, key, None)
-            if val is not None:
-                opts[key] = val
-    return opts
-
-
-def default_num_predict_for_mode(mode: str) -> int:
-    if mode == "one_word":
-        return 24
-    if mode == "short":
-        return 256
-    if mode == "json":
-        return 256
-    if mode == "full":
-        # можно чуть больше, чтобы реже резало длинные ответы
-        return 1536
-    return 768  # default
-
-
-def system_instruction_for_mode(mode: str, schema: Optional[dict]) -> str:
-    base = load_system_prompt().strip()
-
-    if mode == "one_word":
-        return base + "\n\nОтвечай строго одним словом. Без пояснений."
-
-    if mode == "short":
-        # ВАЖНО: short не должен резать списки
-        return (
-            base
-            + "\n\nРежим SHORT: отвечай кратко (обычно 1–3 предложения). "
-            "Но если просят список/шаги/таблицу/несколько пунктов — дай полный список без сокращений."
-        )
-
-    if mode == "json":
-        schema_txt = ""
-        if schema:
-            schema_txt = "\n\nСхема (JSON Schema subset):\n" + json.dumps(schema, ensure_ascii=False)
-        return (
-            base
-            + "\n\nВерни ответ СТРОГО как валидный JSON-объект.\n"
-            "Только JSON, без текста вокруг.\n"
-            "Не используй markdown.\n"
-            'Если сомневаешься — используй {"answer":"..."}.\n'
-            + schema_txt
-        )
-    
-    if mode == "full":
-        return (
-            base
-            + "\n\nРежим FULL: отвечай максимально подробно и структурировано. "
-            "Если уместно — добавляй шаги, примеры, альтернативы и подводные камни."
-        )
-
-    # full/default: базовый промпт
-    return base
-
-
-def ensure_system_message(messages: List[ChatMessage], mode: str, schema: Optional[dict]) -> List[ChatMessage]:
-    system_text = system_instruction_for_mode(mode, schema)
-
-    if messages and messages[0].role == "system":
-        messages[0] = ChatMessage(role="system", content=system_text)
-        return messages
-
-    return [ChatMessage(role="system", content=system_text)] + messages
-
-
-def enforce_one_word(text: str) -> str:
-    t = (text or "").strip()
-    m = re.search(r"[A-Za-zА-Яа-яЁё0-9_-]+", t)
-    return m.group(0) if m else (t[:1] if t else "")
-
-
-def enforce_short(text: str) -> str:
-    # soft-short: до 2 предложений, но если модель сама дала список — лучше не резать.
-    t = (text or "").strip()
-    if "\n" in t and re.search(r"(^|\n)\s*(\d+[\).\]]|-|\*)\s+", t):
-        return t  # похоже на список — не режем
-    parts = re.split(r"(?<=[.!?…])\s+", t)
-    parts = [p for p in parts if p.strip()]
-    if not parts:
-        return t
-    return " ".join(parts[:2]).strip()
-
-
-def _type_ok(value, t: str) -> bool:
-    if t == "string":
-        return isinstance(value, str)
-    if t == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if t == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
-    if t == "boolean":
-        return isinstance(value, bool)
-    if t == "object":
-        return isinstance(value, dict)
-    if t == "array":
-        return isinstance(value, list)
-    return True
-
-
-def validate_simple_json_schema(obj: dict, schema: dict) -> tuple[bool, str]:
-    if not isinstance(schema, dict):
-        return True, ""
-
-    if schema.get("type") and not _type_ok(obj, schema["type"]):
-        return False, f"schema.type ожидается {schema['type']}"
-
-    if schema.get("type") == "object":
-        if not isinstance(obj, dict):
-            return False, "ожидался object"
-
-        required = schema.get("required", [])
-        for k in required:
-            if k not in obj:
-                return False, f"нет обязательного поля '{k}'"
-
-        props = schema.get("properties", {})
-        for k, rule in props.items():
-            if k not in obj:
-                continue
-            if isinstance(rule, dict) and rule.get("type"):
-                if rule["type"] == "array":
-                    if not isinstance(obj[k], list):
-                        return False, f"поле '{k}' должно быть array"
-                    items = rule.get("items", {})
-                    itype = items.get("type")
-                    if itype:
-                        for i, v in enumerate(obj[k]):
-                            if not _type_ok(v, itype):
-                                return False, f"элемент '{k}[{i}]' должен быть {itype}"
-                else:
-                    if not _type_ok(obj[k], rule["type"]):
-                        return False, f"поле '{k}' должно быть {rule['type']}"
-
-    return True, ""
-
-
-def enforce_json(text: str, schema: Optional[dict]) -> dict:
-    t = (text or "").strip()
-    obj: Optional[dict] = None
-
-    try:
-        parsed = json.loads(t)
-        if isinstance(parsed, dict):
-            obj = parsed
-    except Exception:
-        obj = None
-
-    if obj is None and "{" in t and "}" in t:
-        start = t.find("{")
-        end = t.rfind("}")
-        candidate = t[start : end + 1]
-        try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                obj = parsed
-        except Exception:
-            obj = None
-
-    if obj is None:
-        obj = {"answer": t}
-
-    if schema:
-        ok, _ = validate_simple_json_schema(obj, schema)
-        if ok:
-            return obj
-        req = schema.get("required", [])
-        if "answer" in req and "answer" not in obj:
-            obj["answer"] = t
-        return obj
-
-    return obj
-
-
-def apply_response_mode(mode: str, content: str, schema: Optional[dict]) -> Any:
-    if mode == "one_word":
-        return enforce_one_word(content)
-    if mode == "short":
-        return enforce_short(content)
-    if mode == "json":
-        return enforce_json(content, schema)
-    # full/default: без пост-обработки
-    return content
-
-
-def extract_prompt_text(req_messages: List[ChatMessage]) -> str:
-    """
-    Для логов: вытаскиваем весь пользовательский текст из входящего запроса.
-    """
-    parts = []
-    for m in req_messages:
-        if m.role == "user":
-            if isinstance(m.content, dict):
-                parts.append(json.dumps(m.content, ensure_ascii=False))
-            else:
-                parts.append(str(m.content))
-    return "\n\n".join(parts).strip()
+        # don't break API on logging issues
+        print("pg_log_llm_request failed:", e)
 
 
 # =========================
@@ -384,7 +358,7 @@ def set_system(req: SystemPromptUpdate):
 
 
 @app.post("/generate", response_model=GenerateResponse)
-def generate(req: GenerateRequest):
+def generate(req: GenerateRequest, request: Request):
     model_to_use = req.model or DEFAULT_MODEL
 
     payload = {"model": model_to_use, "prompt": req.prompt, "stream": False}
@@ -393,6 +367,12 @@ def generate(req: GenerateRequest):
     if "num_predict" not in opts:
         opts["num_predict"] = 512
     payload["options"] = opts
+
+    # headers/meta
+    ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent")
+    lang = parse_accept_language(request.headers.get("accept-language"))
+    intent = detect_intent(req.prompt)
 
     t0 = time.perf_counter()
     ok = True
@@ -425,6 +405,10 @@ def generate(req: GenerateRequest):
             latency_ms=latency_ms,
             ok=ok,
             error=err_text,
+            ip=ip,
+            user_agent=user_agent,
+            lang=lang,
+            intent=intent,
         )
 
     return GenerateResponse(
@@ -437,13 +421,17 @@ def generate(req: GenerateRequest):
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
-    print("DEBUG response_mode:", req.response_mode, "session_id:", req.session_id)
+def chat(req: ChatRequest, request: Request):
     if req.response_mode == "json" and req.strict_json and not req.json_schema:
         raise HTTPException(status_code=400, detail="strict_json=true requires json_schema")
 
     model_to_use = req.model or DEFAULT_MODEL
     session_id = req.session_id or str(uuid4())
+
+    # headers/meta
+    ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent")
+    lang = parse_accept_language(request.headers.get("accept-language"))
 
     # history
     history = SESSIONS.get(session_id, [])
@@ -483,6 +471,7 @@ def chat(req: ChatRequest):
     final_content_for_log = ""
 
     prompt_for_log = extract_prompt_text(req.messages)
+    intent = detect_intent(prompt_for_log)
 
     try:
         r = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=OLLAMA_TIMEOUT)
@@ -496,7 +485,10 @@ def chat(req: ChatRequest):
         final_content = apply_response_mode(req.response_mode, raw_text, req.json_schema)
 
         if req.response_mode == "json" and req.strict_json and req.json_schema:
-            ok_schema, err_schema = validate_simple_json_schema(final_content, req.json_schema)
+            ok_schema, err_schema = validate_simple_json_schema(
+                json.dumps(final_content, ensure_ascii=False) if isinstance(final_content, dict) else str(final_content),
+                req.json_schema,
+            )
             if not ok_schema:
                 raise HTTPException(status_code=422, detail=f"JSON schema validation failed: {err_schema}")
 
@@ -526,6 +518,10 @@ def chat(req: ChatRequest):
             latency_ms=latency_ms,
             ok=ok,
             error=err_text,
+            ip=ip,
+            user_agent=user_agent,
+            lang=lang,
+            intent=intent,
         )
 
     history.append(assistant_msg)

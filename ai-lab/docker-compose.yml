@@ -1,31 +1,25 @@
-services:
-  open-webui:
-    image: ghcr.io/open-webui/open-webui:latest
-    container_name: open-webui
-    restart: unless-stopped
-    ports:
-      - "3000:8080"
-    environment:
-      - OLLAMA_BASE_URL=http://host.docker.internal:11434
-      # (опционально) если захочешь, позже можно подключить webui к БД/настроить
-    volumes:
-      - open-webui-data:/app/backend/data
-      - F:/Learning_projects/ai/ai-lab/AI_Knowledge:/knowledge
-    depends_on:
-      - postgres
+version: "3.9"
 
+name: ai-lab
+
+services:
   postgres:
     image: postgres:16-alpine
     container_name: ai-postgres
     restart: unless-stopped
     environment:
-      - POSTGRES_DB=ai_bot
-      - POSTGRES_USER=ai_bot
-      - POSTGRES_PASSWORD=ai_bot_password_change_me
+      POSTGRES_DB: ${POSTGRES_DB:-ai_bot}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_bot_password_change_me}
     ports:
       - "5432:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
   pgadmin:
     image: dpage/pgadmin4:latest
@@ -34,15 +28,56 @@ services:
     ports:
       - "5051:80"
     environment:
-      - PGADMIN_DEFAULT_EMAIL=admin@example.com
-      - PGADMIN_DEFAULT_PASSWORD=admin_password_change_me
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-admin_password_change_me}
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     volumes:
       - pgadmin-data:/var/lib/pgadmin
     user: "0:0"
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ai-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin_change_me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # чтобы provisioning мог брать переменные окружения
+      POSTGRES_DB: ${POSTGRES_DB:-ai_bot}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_bot_password_change_me}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:latest
+    container_name: open-webui
+    restart: unless-stopped
+    ports:
+      - "3000:8080"
+    environment:
+      # Ollama у тебя на хосте (Windows), поэтому host.docker.internal
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    volumes:
+      - open-webui-data:/app/backend/data
+      # лучше относительный путь (работает на любой машине, где есть репо)
+      - ./AI_Knowledge:/knowledge
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   open-webui-data:
   pg-data:
   pgadmin-data:
+  grafana_data:
