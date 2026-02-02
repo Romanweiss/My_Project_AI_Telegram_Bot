@@ -1,8 +1,3 @@
-Окей, давай приведём README к текущей “боевой” версии: **Grafana + provisioning + intent/lang/ip поля + актуальная структура**. Ниже готовый `README.md` целиком, копипасть и коммить ✅
-
----
-
-```md
 # RWSS AI Lab 🤖
 
 **Telegram-бот + LLM API (Ollama) + логирование в Postgres + аналитика в Grafana**
